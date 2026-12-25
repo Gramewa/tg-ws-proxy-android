@@ -358,6 +358,7 @@ object ProxyBridge {
                 balancer = balancer,
                 label = label,
                 mediaTag = mediaTag,
+                dialDispatcher = relayDispatcher,
             )
             if (firstWave != null || orderedDomains.size <= 3) {
                 firstWave
@@ -369,6 +370,7 @@ object ProxyBridge {
                     balancer = balancer,
                     label = label,
                     mediaTag = mediaTag,
+                    dialDispatcher = relayDispatcher,
                 )
             }
         }
@@ -414,10 +416,11 @@ object ProxyBridge {
         balancer: DomainBalancer,
         label: String,
         mediaTag: String,
+        dialDispatcher: CoroutineDispatcher = Dispatchers.IO,
     ): CfConnectWinner? {
         if (candidates.isEmpty()) return null
         if (candidates.size == 1) {
-            return connectSingleCfDomain(dc, candidates[0], config, balancer, label, mediaTag)
+            return connectSingleCfDomain(dc, candidates[0], config, balancer, label, mediaTag, dialDispatcher)
         }
 
         val winnerRef = AtomicReference<CfConnectWinner?>(null)
@@ -426,7 +429,7 @@ object ProxyBridge {
         val failedSignal = Channel<Unit>(Channel.CONFLATED)
 
         return coroutineScope {
-            val launcher = launch(Dispatchers.IO) {
+            val launcher = launch(dialDispatcher) {
                 for ((idx, baseDomain) in candidates.withIndex()) {
                     if (winnerRef.get() != null || !isActive) break
                     if (idx > 0) {
@@ -435,7 +438,7 @@ object ProxyBridge {
                     }
                     launch {
                         val res = try {
-                            connectSingleCfDomain(dc, baseDomain, config, balancer, label, mediaTag)
+                            connectSingleCfDomain(dc, baseDomain, config, balancer, label, mediaTag, dialDispatcher)
                         } catch (e: CancellationException) {
                             throw e
                         } catch (_: Exception) {
@@ -481,6 +484,7 @@ object ProxyBridge {
         balancer: DomainBalancer,
         label: String,
         mediaTag: String,
+        dialDispatcher: CoroutineDispatcher = Dispatchers.IO,
     ): CfConnectWinner? {
         val domain = "kws$dc.$baseDomain"
         val cleanIp = config.effectiveCfCleanIp
@@ -497,6 +501,7 @@ object ProxyBridge {
                 config = config,
                 label = label,
                 mediaTag = mediaTag,
+                dialDispatcher = dialDispatcher,
             )
             if (winner == null) {
                 balancer.reportFailure(baseDomain, tlsSpecific = false)
@@ -515,6 +520,7 @@ object ProxyBridge {
                 config = config,
                 label = label,
                 mediaTag = mediaTag,
+                dialDispatcher = dialDispatcher,
             )
             if (http80 != null) return http80
 
@@ -528,6 +534,7 @@ object ProxyBridge {
                 config = config,
                 label = label,
                 mediaTag = mediaTag,
+                dialDispatcher = dialDispatcher,
             )
             if (tls443 != null) return tls443
 
@@ -545,6 +552,7 @@ object ProxyBridge {
             balancer = balancer,
             label = label,
             mediaTag = mediaTag,
+            dialDispatcher = dialDispatcher,
         )
     }
 
@@ -557,6 +565,7 @@ object ProxyBridge {
         config: ProxyConfig,
         label: String,
         mediaTag: String,
+        dialDispatcher: CoroutineDispatcher = Dispatchers.IO,
     ): CfConnectWinner? {
         val started = ProxyClock.monotonicMs()
         return try {
@@ -570,6 +579,7 @@ object ProxyBridge {
                 dohProvider = config.dohProvider,
                 ipPreference = config.ipPreference,
                 cleanIpOverride = cleanIp,
+                ioDispatcher = dialDispatcher,
             )
             val rtt = (ProxyClock.monotonicMs() - started).coerceAtLeast(1L)
             CfConnectWinner(ws, baseDomain, usedPort80 = !secure, rttMs = rtt)
@@ -593,6 +603,7 @@ object ProxyBridge {
         balancer: DomainBalancer,
         label: String,
         mediaTag: String,
+        dialDispatcher: CoroutineDispatcher = Dispatchers.IO,
     ): CfConnectWinner? {
         val winnerRef = AtomicReference<CfConnectWinner?>(null)
         val done = CompletableDeferred<CfConnectWinner?>()
@@ -601,7 +612,7 @@ object ProxyBridge {
         val remaining = AtomicInteger(2)
 
         return coroutineScope {
-            val tlsJob = launch(Dispatchers.IO) {
+            val tlsJob = launch(dialDispatcher) {
                 val started = ProxyClock.monotonicMs()
                 try {
                     val ws = RawWebSocket.connect(
@@ -614,6 +625,7 @@ object ProxyBridge {
                         dohProvider = config.dohProvider,
                         ipPreference = config.ipPreference,
                         cleanIpOverride = cleanIp,
+                        ioDispatcher = dialDispatcher,
                     )
                     val rtt = (ProxyClock.monotonicMs() - started).coerceAtLeast(1L)
                     val win = CfConnectWinner(ws, baseDomain, usedPort80 = false, rttMs = rtt)
@@ -639,7 +651,7 @@ object ProxyBridge {
                 }
             }
 
-            val http80Job = launch(Dispatchers.IO) {
+            val http80Job = launch(dialDispatcher) {
                 // Give TLS :443 a brief head start; wake immediately if :443 fails early.
                 withTimeoutOrNull(AUTO_P80_STAGGER_MS) {
                     tlsFailedSignal.receive()
@@ -662,6 +674,7 @@ object ProxyBridge {
                         dohProvider = config.dohProvider,
                         ipPreference = config.ipPreference,
                         cleanIpOverride = cleanIp,
+                        ioDispatcher = dialDispatcher,
                     )
                     val rtt = (ProxyClock.monotonicMs() - started).coerceAtLeast(1L)
                     val win = CfConnectWinner(ws, baseDomain, usedPort80 = true, rttMs = rtt)

@@ -39,6 +39,13 @@ data class ThroughputTelemetry(
     }
 }
 
+@Immutable
+data class FreezeNotice(
+    val totalGapSec: Long,
+    val awakeStallSec: Long,
+    val detectedAtWallMs: Long,
+)
+
 object ProxyController {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private val opMutex = Mutex()
@@ -58,6 +65,9 @@ object ProxyController {
 
     private val _lastError = MutableStateFlow<String?>(null)
     val lastError: StateFlow<String?> = _lastError.asStateFlow()
+
+    private val _freezeNotice = MutableStateFlow<FreezeNotice?>(null)
+    val freezeNotice: StateFlow<FreezeNotice?> = _freezeNotice.asStateFlow()
 
     private val _statsSnapshot = MutableStateFlow(StatsSnapshot())
     val statsSnapshot: StateFlow<StatsSnapshot> = _statsSnapshot.asStateFlow()
@@ -87,6 +97,14 @@ object ProxyController {
         }
     }
 
+    private val processFrozenCallback: (Long, Long) -> Unit = { elapsedMs, awakeStallMs ->
+        _freezeNotice.value = FreezeNotice(
+            totalGapSec = (elapsedMs / 1000L).coerceAtLeast(1L),
+            awakeStallSec = (awakeStallMs / 1000L).coerceAtLeast(1L),
+            detectedAtWallMs = ProxyClock.wallClockMs(),
+        )
+    }
+
     init {
         ProxyStats.onActiveRouteChanged = {
             if (_isRunning.value) {
@@ -113,12 +131,13 @@ object ProxyController {
         if (_isRunning.value) return Result.success(Unit)
         _isTransitioning.value = true
         _lastError.value = null
+        _freezeNotice.value = null
         try {
             val current = repository.ensureInitialized()
             _settings.value = current
             val cfg = current.toProxyConfig()
             withContext(Dispatchers.IO) {
-                server.start(cfg, persistDomainsCallback)
+                server.start(cfg, persistDomainsCallback, processFrozenCallback)
             }
             repository.setWasRunning(true)
             _settings.value = current.copy(wasRunning = true)
@@ -150,13 +169,14 @@ object ProxyController {
     suspend fun restartProxy(): Result<Unit> = opMutex.withLock {
         _isTransitioning.value = true
         _lastError.value = null
+        _freezeNotice.value = null
         try {
             stopInternal(persistStopped = false)
             val current = repository.ensureInitialized()
             _settings.value = current
             val cfg = current.toProxyConfig()
             withContext(Dispatchers.IO) {
-                server.start(cfg, persistDomainsCallback)
+                server.start(cfg, persistDomainsCallback, processFrozenCallback)
             }
             repository.setWasRunning(true)
             _settings.value = current.copy(wasRunning = true)
@@ -353,6 +373,10 @@ object ProxyController {
         _lastError.value = null
     }
 
+    fun dismissFreezeNotice() {
+        _freezeNotice.value = null
+    }
+
     private suspend fun stopInternal(persistStopped: Boolean) {
         tickerJob?.cancel()
         tickerJob = null
@@ -365,6 +389,7 @@ object ProxyController {
         }
         _isRunning.value = false
         _currentConfig.value = null
+        _freezeNotice.value = null
         _uptimeSeconds.value = 0L
         _statsSnapshot.value = ProxyStats.snapshot()
         _telemetry.value = ThroughputTelemetry()

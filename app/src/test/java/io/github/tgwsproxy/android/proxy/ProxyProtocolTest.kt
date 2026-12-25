@@ -3,6 +3,7 @@ package io.github.tgwsproxy.android.proxy
 import io.github.tgwsproxy.android.update.AppUpdater
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
@@ -25,6 +26,7 @@ import java.net.SocketTimeoutException
 import java.nio.channels.ServerSocketChannel
 import java.security.MessageDigest
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import javax.crypto.Mac
 import javax.crypto.spec.SecretKeySpec
@@ -1393,7 +1395,353 @@ class ProxyProtocolTest {
     fun proxyClockMonotonicIsPositiveAndNonDecreasing() {
         val t1 = ProxyClock.monotonicMs()
         val t2 = ProxyClock.monotonicMs()
+        val u1 = ProxyClock.uptimeMs()
+        val u2 = ProxyClock.uptimeMs()
         assertTrue("Expected monotonicMs > 0, got $t1", t1 > 0L)
         assertTrue("Expected monotonic clock non-decreasing: $t1 -> $t2", t2 >= t1)
+        assertTrue("Expected uptimeMs > 0, got $u1", u1 > 0L)
+        assertTrue("Expected uptime clock non-decreasing: $u1 -> $u2", u2 >= u1)
+    }
+
+    @Test
+    fun clientDisconnectWatcherEarlyEofDetectsClosedPeerAndPreservesLiveBytes() {
+        val server = ServerSocketChannel.open().apply {
+            configureBlocking(true)
+            socket().reuseAddress = true
+            socket().bind(InetSocketAddress(InetAddress.getByName("127.0.0.1"), 0))
+        }
+        try {
+            // Subtest A: stale backlog socket wrote handshake + extra bytes and already closed
+            val deadClient = Socket("127.0.0.1", server.socket().localPort).apply { tcpNoDelay = true }
+            val deadChan = server.accept()
+            deadClient.getOutputStream().write(("HANDSHAKE_64_BYTES".padEnd(64, 'x') + "EXTRA").toByteArray(Charsets.US_ASCII))
+            deadClient.getOutputStream().flush()
+            deadClient.close()
+
+            val deadPre = BufferedClientInputStream(SocketChannelInputStream(deadChan), 8192)
+            val deadInit = ByteArray(64)
+            DataInputStream(deadPre).readFully(deadInit)
+            // Small wait so kernel delivers FIN cleanly on loopback
+            Thread.sleep(20L)
+            assertTrue(
+                "Expected isDisconnectedNow to detect pre-closed client socket",
+                ClientDisconnectWatcher.isDisconnectedNow(deadChan, deadPre),
+            )
+            assertTrue("Expected channel blocking mode restored after probe", deadChan.isBlocking)
+            runCatching { deadChan.close() }
+
+            // Subtest B: live client pipelined payload after handshake -> returns false and preserves exact FIFO
+            val liveClient = Socket("127.0.0.1", server.socket().localPort).apply { tcpNoDelay = true }
+            val liveChan = server.accept()
+            liveClient.getOutputStream().write(("HANDSHAKE_64_BYTES".padEnd(64, 'y') + "PIPELINED").toByteArray(Charsets.US_ASCII))
+            liveClient.getOutputStream().flush()
+
+            val livePre = BufferedClientInputStream(SocketChannelInputStream(liveChan), 8192)
+            val liveData = DataInputStream(livePre)
+            val liveInit = ByteArray(64)
+            liveData.readFully(liveInit)
+
+            assertFalse(
+                "Expected live client socket not to be flagged as disconnected",
+                ClientDisconnectWatcher.isDisconnectedNow(liveChan, livePre),
+            )
+            assertTrue("Expected live channel to remain blocking", liveChan.isBlocking)
+
+            liveClient.getOutputStream().write("_TAIL".toByteArray(Charsets.US_ASCII))
+            liveClient.getOutputStream().flush()
+
+            val rest = ByteArray("PIPELINED_TAIL".length)
+            liveData.readFully(rest)
+            assertEquals("PIPELINED_TAIL", String(rest, Charsets.US_ASCII))
+            runCatching { liveChan.close() }
+            runCatching { liveClient.close() }
+        } finally {
+            runCatching { server.close() }
+        }
+    }
+
+    @Test
+    fun clientDisconnectWatcherCancelledRegistrationNeverFlipsChannelNonBlocking(): Unit = runBlocking {
+        val watcher = ClientDisconnectWatcher(opWaitTimeoutMs = 50L)
+        watcher.start()
+        val server = ServerSocketChannel.open().apply {
+            configureBlocking(true)
+            socket().reuseAddress = true
+            socket().bind(InetSocketAddress(InetAddress.getByName("127.0.0.1"), 0))
+        }
+        val selectorEntered = CountDownLatch(1)
+        val releaseSelector = CountDownLatch(1)
+        val drainComplete = CountDownLatch(1)
+        try {
+            val client = Socket("127.0.0.1", server.socket().localPort).apply {
+                tcpNoDelay = true
+                soTimeout = 2_000
+            }
+            val chan = server.accept()
+            val preIn = BufferedClientInputStream(SocketChannelInputStream(chan), 1024)
+            val guard = watcher.createGuard(chan, preIn)
+
+            // Stall selector loop briefly so guard's registration latch deterministically times out.
+            watcher.enqueueOpForTest {
+                selectorEntered.countDown()
+                releaseSelector.await(2, TimeUnit.SECONDS)
+            }
+            assertTrue(selectorEntered.await(1, TimeUnit.SECONDS))
+
+            val res = guard.guard {
+                assertTrue("Channel must remain blocking when registration timed out", chan.isBlocking)
+                "ok"
+            }
+            assertEquals("ok", res)
+
+            // Unblock selector and wait for the abandoned registration op to be drained.
+            watcher.enqueueOpForTest { drainComplete.countDown() }
+            releaseSelector.countDown()
+            assertTrue(drainComplete.await(1, TimeUnit.SECONDS))
+
+            // Abandoned registration op must NOT have flipped the channel to non-blocking mode.
+            assertTrue("Channel must stay blocking after abandoned registration drains", chan.isBlocking)
+
+            val stream = RawClientStream(chan.socket(), DataInputStream(preIn), SocketChannelOutputStream(chan))
+            client.getOutputStream().write("PING".toByteArray(Charsets.US_ASCII))
+            client.getOutputStream().flush()
+            assertEquals("PING", String(stream.readExactly(4), Charsets.US_ASCII))
+            stream.write("PONG".toByteArray(Charsets.US_ASCII))
+            val pong = ByteArray(4)
+            DataInputStream(client.getInputStream()).readFully(pong)
+            assertEquals("PONG", String(pong, Charsets.US_ASCII))
+
+            runCatching { client.close() }
+            runCatching { chan.close() }
+            Unit
+        } finally {
+            releaseSelector.countDown()
+            watcher.stop()
+            runCatching { server.close() }
+        }
+    }
+
+    @Test
+    fun processFreezeWatchdogDistinguishesOsFreezeFromNormalDeepSleep() {
+        // Normal 60s tick
+        val normal = TgWsProxyServer.assessWatchdogTick(
+            expectedIntervalMs = 60_000L,
+            elapsedDeltaMs = 60_150L,
+            uptimeDeltaMs = 60_150L,
+        )
+        assertFalse(normal.isFrozen)
+        assertFalse(normal.isDeepSleepWake)
+
+        // Normal 8-hour overnight CPU deep sleep (elapsedRealtime jumped 8h, uptimeMillis only 60.5s)
+        val deepSleep = TgWsProxyServer.assessWatchdogTick(
+            expectedIntervalMs = 60_000L,
+            elapsedDeltaMs = 8L * 3_600_000L + 60_500L,
+            uptimeDeltaMs = 60_500L,
+        )
+        assertFalse("Overnight deep sleep must not trigger freeze warning", deepSleep.isFrozen)
+        assertTrue("Overnight deep sleep should trigger silent DNS/pool refresh", deepSleep.isDeepSleepWake)
+
+        // Full 3h 43m OS/OEM app freeze while CPU was awake
+        val fullFreeze = TgWsProxyServer.assessWatchdogTick(
+            expectedIntervalMs = 60_000L,
+            elapsedDeltaMs = 13_385_000L,
+            uptimeDeltaMs = 13_385_000L,
+        )
+        assertTrue(fullFreeze.isFrozen)
+        assertFalse(fullFreeze.isDeepSleepWake)
+        assertEquals(13_325_000L, fullFreeze.awakeStallMs)
+        assertEquals("3h 43m", TgWsProxyServer.formatFreezeDuration(fullFreeze.elapsedDeltaMs))
+
+        // Mixed sleep + 45s user awake stall waiting in Telegram while proxy remained frozen
+        val mixedFreeze = TgWsProxyServer.assessWatchdogTick(
+            expectedIntervalMs = 60_000L,
+            elapsedDeltaMs = 3L * 3_600_000L,
+            uptimeDeltaMs = 105_000L,
+        )
+        assertTrue(mixedFreeze.isFrozen)
+        assertEquals(45_000L, mixedFreeze.awakeStallMs)
+        assertEquals("45s", TgWsProxyServer.formatFreezeDuration(mixedFreeze.awakeStallMs))
+        assertEquals("2m 15s", TgWsProxyServer.formatFreezeDuration(135_000L))
+    }
+
+    @Test
+    fun rawWebSocketRelayCompletesBidirectionallyOnCustomRelayDispatcher(): Unit = runBlocking {
+        val customDispatcher = Executors.newCachedThreadPool { r ->
+            Thread(r, "custom-relay-test").apply { isDaemon = true }
+        }.asCoroutineDispatcher()
+
+        val wsServer = ServerSocket(0, 5, InetAddress.getByName("127.0.0.1"))
+        val wsThread = thread(isDaemon = true) {
+            wsServer.accept().use { s ->
+                val input = DataInputStream(s.getInputStream())
+                val out = s.getOutputStream()
+                var wsKey = ""
+                while (true) {
+                    val line = RawWebSocket.readHttpLine(input) ?: break
+                    if (line.isEmpty()) break
+                    if (line.startsWith("Sec-WebSocket-Key:", ignoreCase = true)) {
+                        wsKey = line.substringAfter(':').trim()
+                    }
+                }
+                val accept = RawWebSocket.computeWebSocketAccept(wsKey)
+                out.write(
+                    ("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n" +
+                        "Connection: Upgrade\r\nSec-WebSocket-Accept: $accept\r\n\r\n").toByteArray(Charsets.US_ASCII)
+                )
+                out.flush()
+
+                // Read masked WS frame from client, echo it back unmasked
+                val b0 = input.readUnsignedByte()
+                val b1 = input.readUnsignedByte()
+                assertEquals(RawWebSocket.OP_BINARY, b0 and 0x0F)
+                val len = b1 and 0x7F
+                val mask = ByteArray(4).also { input.readFully(it) }
+                val payload = ByteArray(len).also { input.readFully(it) }
+                for (i in 0 until len) payload[i] = (payload[i].toInt() xor mask[i and 3].toInt()).toByte()
+
+                out.write(byteArrayOf((0x80 or RawWebSocket.OP_BINARY).toByte(), payload.size.toByte()) + payload)
+                out.flush()
+                runCatching { input.read() }
+            }
+        }
+
+        val clientServer = ServerSocketChannel.open().apply {
+            configureBlocking(true)
+            socket().reuseAddress = true
+            socket().bind(InetSocketAddress(InetAddress.getByName("127.0.0.1"), 0))
+        }
+        val clientSock = Socket("127.0.0.1", clientServer.socket().localPort).apply {
+            tcpNoDelay = true
+            soTimeout = 3_000
+        }
+        val serverChan = clientServer.accept()
+        try {
+            val secret = ByteArray(16) { (it + 3).toByte() }
+            val rnd = ByteArray(64) { (0x10 + it).toByte() }
+            val decPrekeyIv = rnd.copyOfRange(8, 56)
+            val cltEncKey = MessageDigest.getInstance("SHA-256").apply {
+                update(decPrekeyIv.copyOfRange(0, 32)); update(secret)
+            }.digest()
+            val cltEncIv = decPrekeyIv.copyOfRange(32, 48)
+            val encFull = AesCtr(cltEncKey, cltEncIv).update(rnd)
+            val tailPlain = HandshakeCrypto.PROTO_TAG_INTERMEDIATE + byteArrayOf(2, 0, 0x01, 0x02)
+            val initBytes = rnd.copyOf()
+            for (i in 0 until 8) {
+                val ks = encFull[56 + i].toInt() xor rnd[56 + i].toInt()
+                initBytes[56 + i] = (tailPlain[i].toInt() xor ks).toByte()
+            }
+            val parsed = HandshakeCrypto.tryHandshake(initBytes, secret)!!
+            val relayInit = HandshakeCrypto.generateRelayInit(parsed.protoTag, 2)
+            val ctx = HandshakeCrypto.buildCryptoCtx(parsed.decPrekeyAndIv, secret, relayInit)
+
+            val ws = RawWebSocket.connect(
+                host = "127.0.0.1",
+                domain = "127.0.0.1",
+                timeoutMs = 2_000,
+                secure = false,
+                portOverride = wsServer.localPort,
+                ioDispatcher = customDispatcher,
+            )
+            val clientStream = RawClientStream(
+                serverChan.socket(),
+                DataInputStream(BufferedClientInputStream(SocketChannelInputStream(serverChan), 8192)),
+                SocketChannelOutputStream(serverChan),
+            )
+
+            val clientJob = launch(Dispatchers.IO) {
+                val outPayload = byteArrayOf(8, 0, 0, 0, 11, 22, 33, 44, 55, 66, 77, 88)
+                clientSock.getOutputStream().write(outPayload)
+                clientSock.getOutputStream().flush()
+
+                val replyBuf = ByteArray(outPayload.size)
+                DataInputStream(clientSock.getInputStream()).readFully(replyBuf)
+                assertEquals(outPayload.size, replyBuf.size)
+                clientSock.close()
+            }
+
+            ProxyBridge.bridgeWsReencrypt(
+                stream = clientStream,
+                ws = ws,
+                label = "custom-disp-test",
+                ctx = ctx,
+                dc = 2,
+                isMedia = false,
+                splitter = null,
+                relayDispatcher = customDispatcher,
+            )
+            clientJob.join()
+        } finally {
+            runCatching { clientSock.close() }
+            runCatching { serverChan.close() }
+            runCatching { clientServer.close() }
+            runCatching { wsServer.close() }
+            wsThread.join(1_000L)
+            customDispatcher.close()
+        }
+    }
+
+    @Test
+    fun tgWsProxyServerDiscardsPreClosedBacklogClientsWithoutFallbackSpam(): Unit = runBlocking {
+        val freePort = ServerSocket(0, 1, InetAddress.getByName("127.0.0.1")).use { it.localPort }
+        val secretHex = "0123456789abcdef0123456789abcdef"
+        val secret = ByteArray(16) { idx -> secretHex.substring(idx * 2, idx * 2 + 2).toInt(16).toByte() }
+        val server = TgWsProxyServer()
+        val cfg = ProxyConfig(
+            host = "127.0.0.1",
+            port = freePort,
+            secret = secretHex,
+            poolSize = 0,
+            fallbackCfproxy = true,
+            cfproxyUserDomains = listOf("example.co.uk"),
+            disableSecure = true,
+        )
+
+        // Build a valid 64-byte obfs2 DC2 client handshake
+        val rnd = ByteArray(64) { (0x30 + it).toByte() }
+        val decPrekeyIv = rnd.copyOfRange(8, 56)
+        val cltEncKey = MessageDigest.getInstance("SHA-256").apply {
+            update(decPrekeyIv.copyOfRange(0, 32)); update(secret)
+        }.digest()
+        val cltEncIv = decPrekeyIv.copyOfRange(32, 48)
+        val encFull = AesCtr(cltEncKey, cltEncIv).update(rnd)
+        val tailPlain = HandshakeCrypto.PROTO_TAG_SECURE + byteArrayOf(2, 0, 0x33, 0x44)
+        val handshake = rnd.copyOf()
+        for (i in 0 until 8) {
+            val ks = encFull[56 + i].toInt() xor rnd[56 + i].toInt()
+            handshake[56 + i] = (tailPlain[i].toInt() xor ks).toByte()
+        }
+
+        try {
+            server.start(cfg)
+            ProxyLogger.clear()
+
+            // Simulate stale clients from a frozen accept backlog: send handshake and close immediately.
+            repeat(5) {
+                Socket("127.0.0.1", freePort).use { sock ->
+                    sock.tcpNoDelay = true
+                    sock.getOutputStream().write(handshake)
+                    sock.getOutputStream().flush()
+                }
+            }
+
+            // Wait for server handlers to drain and finish
+            val deadline = ProxyClock.monotonicMs() + 2_000L
+            while (ProxyClock.monotonicMs() < deadline) {
+                if (ProxyStats.connectionsTotal.get() >= 5L && ProxyStats.connectionsActive.get() == 0L) {
+                    break
+                }
+                delay(20L)
+            }
+
+            assertEquals(5L, ProxyStats.connectionsTotal.get())
+            assertEquals(0L, ProxyStats.connectionsActive.get())
+            val logs = ProxyLogger.exportText()
+            assertFalse(
+                "Pre-closed clients must not spam fallback INFO logs, got:\n$logs",
+                logs.contains("direct WS unavailable -> fallback") || logs.contains("trying CF proxy"),
+            )
+        } finally {
+            server.stop()
+        }
     }
 }

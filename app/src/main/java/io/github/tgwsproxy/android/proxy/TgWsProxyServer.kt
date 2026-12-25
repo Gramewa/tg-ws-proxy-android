@@ -38,7 +38,47 @@ class TgWsProxyServer {
         private const val BAD_HANDSHAKE_DRAIN_LIMIT = 64 * 1024
         private const val BAD_HANDSHAKE_DRAIN_TIMEOUT_MS = 5_000L
         private const val MAX_CONCURRENT_CLIENTS = 256
+        internal const val STATS_INTERVAL_MS = 60_000L
+        internal const val FREEZE_DETECT_THRESHOLD_MS = 30_000L
+        internal const val DEEP_SLEEP_REFRESH_THRESHOLD_MS = 180_000L
         private val random = SecureRandom()
+
+        internal data class WatchdogAssessment(
+            val isFrozen: Boolean,
+            val isDeepSleepWake: Boolean,
+            val elapsedDeltaMs: Long,
+            val awakeStallMs: Long,
+        )
+
+        internal fun assessWatchdogTick(
+            expectedIntervalMs: Long = STATS_INTERVAL_MS,
+            elapsedDeltaMs: Long,
+            uptimeDeltaMs: Long,
+        ): WatchdogAssessment {
+            val safeElapsed = elapsedDeltaMs.coerceAtLeast(0L)
+            val safeUptime = uptimeDeltaMs.coerceAtLeast(0L)
+            val awakeStallMs = (safeUptime - expectedIntervalMs).coerceAtLeast(0L)
+            val isFrozen = awakeStallMs >= FREEZE_DETECT_THRESHOLD_MS
+            val isDeepSleepWake = !isFrozen && safeElapsed >= DEEP_SLEEP_REFRESH_THRESHOLD_MS
+            return WatchdogAssessment(
+                isFrozen = isFrozen,
+                isDeepSleepWake = isDeepSleepWake,
+                elapsedDeltaMs = safeElapsed,
+                awakeStallMs = awakeStallMs,
+            )
+        }
+
+        internal fun formatFreezeDuration(durationMs: Long): String {
+            val totalSec = (durationMs / 1000L).coerceAtLeast(1L)
+            val hours = totalSec / 3600L
+            val minutes = (totalSec % 3600L) / 60L
+            val seconds = totalSec % 60L
+            return when {
+                hours > 0L -> "${hours}h ${minutes}m"
+                minutes > 0L -> "${minutes}m ${seconds}s"
+                else -> "${seconds}s"
+            }
+        }
     }
 
     private val lastClientActivityMs = AtomicLong(ProxyClock.monotonicMs())
@@ -116,6 +156,7 @@ class TgWsProxyServer {
     fun start(
         config: ProxyConfig,
         onDomainsPersisted: (List<String>) -> Unit = {},
+        onProcessFrozen: (elapsedMs: Long, awakeStallMs: Long) -> Unit = { _, _ -> },
     ) {
         if (isRunning) {
             stop()
@@ -240,8 +281,42 @@ class TgWsProxyServer {
         cfWorkerPool.warmup()
 
         scope.launch {
+            var lastElapsed = ProxyClock.monotonicMs()
+            var lastUptime = ProxyClock.uptimeMs()
             while (isActive) {
-                delay(60_000L)
+                delay(STATS_INTERVAL_MS)
+                val nowElapsed = ProxyClock.monotonicMs()
+                val nowUptime = ProxyClock.uptimeMs()
+                val assessment = assessWatchdogTick(
+                    expectedIntervalMs = STATS_INTERVAL_MS,
+                    elapsedDeltaMs = nowElapsed - lastElapsed,
+                    uptimeDeltaMs = nowUptime - lastUptime,
+                )
+                lastElapsed = nowElapsed
+                lastUptime = nowUptime
+
+                if (assessment.isFrozen) {
+                    ProxyLogger.w(
+                        "Process was frozen by system for ${formatFreezeDuration(assessment.elapsedDeltaMs)} " +
+                            "(awake stall ${formatFreezeDuration(assessment.awakeStallMs)}); " +
+                            "disable battery optimization for reliable background proxy"
+                    )
+                    DnsResolver.clearCache()
+                    ProxyBridge.resetTcpBackoff()
+                    cfRefresher.triggerRefreshIfStale()
+                    runCatching {
+                        onProcessFrozen(assessment.elapsedDeltaMs, assessment.awakeStallMs)
+                    }
+                } else if (assessment.isDeepSleepWake) {
+                    ProxyLogger.d(
+                        "Resumed after device sleep (${formatFreezeDuration(assessment.elapsedDeltaMs)}); " +
+                            "clearing DNS cache"
+                    )
+                    DnsResolver.clearCache()
+                    ProxyBridge.resetTcpBackoff()
+                    cfRefresher.triggerRefreshIfStale()
+                }
+
                 ProxyLogger.i("stats: ${ProxyStats.summary()}")
                 h2Pool?.logStats()
             }
@@ -497,6 +572,11 @@ class TgWsProxyServer {
                 ProxyStats.connectionsBad.incrementAndGet()
                 ProxyLogger.w("[$label] bad handshake (wrong secret or proto)")
                 drainBadHandshake(stream, channel)
+                return
+            }
+
+            if (ClientDisconnectWatcher.isDisconnectedNow(channel, preReadIn)) {
+                ProxyLogger.d("[$label] client disconnected before upstream setup")
                 return
             }
 

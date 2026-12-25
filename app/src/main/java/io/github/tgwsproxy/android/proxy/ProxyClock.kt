@@ -18,9 +18,27 @@ object ProxyClock {
         false
     }
 
+    private val useUptimeMillis: Boolean = try {
+        SystemClock.uptimeMillis() > 0L
+    } catch (_: Throwable) {
+        false
+    }
+
     fun monotonicMs(): Long {
         return if (useElapsedRealtime) {
             SystemClock.elapsedRealtime()
+        } else {
+            JVM_MONOTONIC_BASE_MS + ((System.nanoTime() - originNanos) / 1_000_000L)
+        }
+    }
+
+    /**
+     * Awake-only monotonic clock: pauses during CPU deep sleep, but keeps advancing while the
+     * device CPU is awake even if this app process is frozen by Android/OEM app freezer.
+     */
+    fun uptimeMs(): Long {
+        return if (useUptimeMillis) {
+            SystemClock.uptimeMillis()
         } else {
             JVM_MONOTONIC_BASE_MS + ((System.nanoTime() - originNanos) / 1_000_000L)
         }

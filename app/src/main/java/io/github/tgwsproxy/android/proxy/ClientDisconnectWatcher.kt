@@ -18,6 +18,7 @@ import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.coroutines.coroutineContext
 
@@ -236,11 +237,76 @@ interface ClientSetupGuard {
  * `client_setup` parity). Any early payload bytes sent by the client during dial are safely
  * buffered into [BufferedClientInputStream] in exact FIFO order.
  */
-class ClientDisconnectWatcher {
+class ClientDisconnectWatcher(
+    private val opWaitTimeoutMs: Long = OP_WAIT_TIMEOUT_MS,
+) {
     companion object {
         internal const val MAX_PRE_READ_BYTES = 64 * 1024
         private const val SELECT_TIMEOUT_MS = 250L
         private const val OP_WAIT_TIMEOUT_MS = 1_000L
+        private const val OP_PENDING = 0
+        private const val OP_RUNNING = 1
+        private const val OP_CANCELLED = 2
+
+        /**
+         * Performs a fast, lock-free non-blocking EOF probe on an unregistered blocking [SocketChannel]
+         * to discard already-closed clients (for example, stale connections queued in the kernel
+         * accept backlog while the process was frozen) before touching upstream pools or logging.
+         *
+         * Any unread bytes sent by a live client are preserved in exact FIFO order in [preReadStream].
+         * Always restores blocking mode before returning.
+         */
+        fun isDisconnectedNow(
+            channel: SocketChannel,
+            preReadStream: BufferedClientInputStream,
+        ): Boolean {
+            if (!channel.isOpen) return true
+            if (preReadStream.preReadBytes() >= MAX_PRE_READ_BYTES) return false
+            return try {
+                channel.configureBlocking(false)
+                try {
+                    drainOrDetectEof(channel, preReadStream)
+                } finally {
+                    if (channel.isOpen) {
+                        runCatching { channel.configureBlocking(true) }
+                    }
+                }
+            } catch (_: Exception) {
+                !channel.isOpen
+            }
+        }
+
+        /**
+         * Reads any currently available bytes from a non-blocking [channel] into [preReadStream].
+         * Returns `true` if EOF or socket error was detected, `false` if the peer is still open.
+         */
+        internal fun drainOrDetectEof(
+            channel: SocketChannel,
+            preReadStream: BufferedClientInputStream,
+        ): Boolean {
+            val tmp = ByteBuffer.allocate(4096)
+            while (preReadStream.preReadBytes() < MAX_PRE_READ_BYTES) {
+                tmp.clear()
+                val maxRead = (MAX_PRE_READ_BYTES - preReadStream.preReadBytes()).coerceAtMost(tmp.capacity())
+                tmp.limit(maxRead)
+                val n = try {
+                    channel.read(tmp)
+                } catch (_: IOException) {
+                    return true
+                }
+                when {
+                    n < 0 -> return true
+                    n == 0 -> return false
+                    else -> {
+                        val chunk = ByteArray(n)
+                        tmp.flip()
+                        tmp.get(chunk)
+                        preReadStream.appendPreRead(chunk)
+                    }
+                }
+            }
+            return false
+        }
     }
 
     private data class WatchEntry(
@@ -315,6 +381,7 @@ class ClientDisconnectWatcher {
             val keyRef = AtomicReference<SelectionKey?>(null)
             val registered = AtomicBoolean(false)
             val immediateEof = AtomicBoolean(false)
+            val regState = AtomicInteger(OP_PENDING)
             val regLatch = CountDownLatch(1)
 
             val watchEntry = WatchEntry(
@@ -327,6 +394,10 @@ class ClientDisconnectWatcher {
             )
 
             enqueueOp(sel) {
+                if (!regState.compareAndSet(OP_PENDING, OP_RUNNING)) {
+                    regLatch.countDown()
+                    return@enqueueOp
+                }
                 try {
                     if (!running.get() || !sel.isOpen) {
                         // Watcher stopped concurrently; fall through without watching.
@@ -358,7 +429,14 @@ class ClientDisconnectWatcher {
                     regLatch.countDown()
                 }
             }
-            awaitQuietly(regLatch)
+            if (!awaitQuietly(regLatch)) {
+                // Cancel pending op so the selector cannot switch the channel to non-blocking later
+                // while block() or the relay loop is already using blocking SocketChannel I/O.
+                if (!regState.compareAndSet(OP_PENDING, OP_CANCELLED)) {
+                    // Selector already claimed the op; wait for its non-blocking registration to finish.
+                    awaitQuietly(regLatch)
+                }
+            }
 
             if (immediateEof.get() || clientGone.get()) {
                 throw CancellationException("Client disconnected before upstream setup")
@@ -372,11 +450,16 @@ class ClientDisconnectWatcher {
                 }
                 block()
             } finally {
-                if (registered.get()) {
+                if (registered.get() || keyRef.get() != null || (channel.isOpen && !channel.isBlocking)) {
                     val activeSel = selector
                     if (activeSel != null && running.get() && activeSel.isOpen) {
+                        val unregState = AtomicInteger(OP_PENDING)
                         val unregLatch = CountDownLatch(1)
                         enqueueOp(activeSel) {
+                            if (!unregState.compareAndSet(OP_PENDING, OP_RUNNING)) {
+                                unregLatch.countDown()
+                                return@enqueueOp
+                            }
                             try {
                                 keyRef.getAndSet(null)?.cancel()
                                 // Flush cancelled key from the selector so configureBlocking(true) succeeds immediately.
@@ -388,9 +471,14 @@ class ClientDisconnectWatcher {
                                 unregLatch.countDown()
                             }
                         }
-                        awaitQuietly(unregLatch)
+                        if (!awaitQuietly(unregLatch)) {
+                            if (!unregState.compareAndSet(OP_PENDING, OP_CANCELLED)) {
+                                awaitQuietly(unregLatch)
+                            }
+                        }
                         if (channel.isOpen && !channel.isBlocking) {
                             runCatching { keyRef.getAndSet(null)?.cancel() }
+                            runCatching { activeSel.wakeup() }
                             runCatching { channel.configureBlocking(true) }
                         }
                     } else {
@@ -404,6 +492,11 @@ class ClientDisconnectWatcher {
         }
     }
 
+    internal fun enqueueOpForTest(op: () -> Unit) {
+        val sel = selector ?: return
+        enqueueOp(sel, op)
+    }
+
     private fun enqueueOp(sel: Selector, op: () -> Unit) {
         pendingOps.add(op)
         sel.wakeup()
@@ -413,11 +506,12 @@ class ClientDisconnectWatcher {
         }
     }
 
-    private fun awaitQuietly(latch: CountDownLatch) {
-        try {
-            latch.await(OP_WAIT_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+    private fun awaitQuietly(latch: CountDownLatch): Boolean {
+        return try {
+            latch.await(opWaitTimeoutMs, TimeUnit.MILLISECONDS)
         } catch (_: InterruptedException) {
             Thread.currentThread().interrupt()
+            false
         }
     }
 
@@ -474,37 +568,5 @@ class ClientDisconnectWatcher {
             runCatching { sel.close() }
             drainPendingOps()
         }
-    }
-
-    /**
-     * Reads any currently available bytes from a non-blocking [channel] into [preReadStream].
-     * Returns `true` if EOF or socket error was detected, `false` if the peer is still open.
-     */
-    private fun drainOrDetectEof(
-        channel: SocketChannel,
-        preReadStream: BufferedClientInputStream,
-    ): Boolean {
-        val tmp = ByteBuffer.allocate(4096)
-        while (preReadStream.preReadBytes() < MAX_PRE_READ_BYTES) {
-            tmp.clear()
-            val maxRead = (MAX_PRE_READ_BYTES - preReadStream.preReadBytes()).coerceAtMost(tmp.capacity())
-            tmp.limit(maxRead)
-            val n = try {
-                channel.read(tmp)
-            } catch (_: IOException) {
-                return true
-            }
-            when {
-                n < 0 -> return true
-                n == 0 -> return false
-                else -> {
-                    val chunk = ByteArray(n)
-                    tmp.flip()
-                    tmp.get(chunk)
-                    preReadStream.appendPreRead(chunk)
-                }
-            }
-        }
-        return false
     }
 }

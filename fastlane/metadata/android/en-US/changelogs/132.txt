@@ -1,0 +1,4 @@
+• Added OS process-freeze watchdog (ignoring normal Deep Sleep) and prominent UI alerts for background restrictions, disabled notifications, and quick WakeLock toggle.
+• Discard pre-closed backlog clients immediately after handshake before touching connection pools or flooding logs.
+• Fixed registration timeout race in ClientDisconnectWatcher.
+• Offloaded RawWebSocket relay I/O and CF proxy dials from Dispatchers.IO onto the dedicated relay dispatcher.

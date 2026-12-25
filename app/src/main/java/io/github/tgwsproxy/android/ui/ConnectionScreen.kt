@@ -1,5 +1,7 @@
 package io.github.tgwsproxy.android.ui
 
+import android.app.ActivityManager
+import android.app.NotificationManager
 import android.content.ActivityNotFoundException
 import android.content.ClipData
 import android.content.ClipDescription
@@ -51,16 +53,19 @@ import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.KeyOff
+import androidx.compose.material.icons.rounded.NotificationsOff
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material.icons.rounded.Speed
 import androidx.compose.material.icons.rounded.SyncAlt
+import androidx.compose.material.icons.rounded.WarningAmber
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
@@ -77,6 +82,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -113,16 +119,21 @@ fun ConnectionScreen(
     val isRunning by ProxyController.isRunning.collectAsStateWithLifecycle()
     val isTransitioning by ProxyController.isTransitioning.collectAsStateWithLifecycle()
     val lastError by ProxyController.lastError.collectAsStateWithLifecycle()
+    val freezeNotice by ProxyController.freezeNotice.collectAsStateWithLifecycle()
     val stats by ProxyController.statsSnapshot.collectAsStateWithLifecycle()
     val telemetry by ProxyController.telemetry.collectAsStateWithLifecycle()
     val uptimeSec by ProxyController.uptimeSeconds.collectAsStateWithLifecycle()
     val activeConfig by ProxyController.currentConfig.collectAsStateWithLifecycle()
 
     var ignoringBattery by remember { mutableStateOf(isIgnoringBatteryOptimizations(context)) }
+    var backgroundRestricted by remember { mutableStateOf(isBackgroundRestricted(context)) }
+    var notificationsEnabled by remember { mutableStateOf(areNotificationsEnabled(context)) }
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_RESUME) {
                 ignoringBattery = isIgnoringBatteryOptimizations(context)
+                backgroundRestricted = isBackgroundRestricted(context)
+                notificationsEnabled = areNotificationsEnabled(context)
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
@@ -163,6 +174,7 @@ fun ConnectionScreen(
 
     val goodConns = stats.connectionsWs + stats.connectionsCfproxy + stats.connectionsH2 + stats.connectionsTcpFallback
     val showKeyMismatch = isRunning && stats.connectionsBad >= 2L && goodConns == 0L
+    val showUrgentBgAlert = freezeNotice != null || backgroundRestricted || (isRunning && !notificationsEnabled)
 
     Column(
         modifier = Modifier
@@ -189,6 +201,63 @@ fun ConnectionScreen(
                 message = lastError.orEmpty(),
                 onDismiss = { ProxyController.clearError() },
             )
+        }
+
+        AnimatedVisibility(
+            visible = showUrgentBgAlert,
+            enter = fadeIn(tween(180)) + expandVertically(),
+            exit = fadeOut(tween(140)) + shrinkVertically(),
+        ) {
+            val activeFreeze = freezeNotice
+            when {
+                activeFreeze != null -> {
+                    val gapText = formatFreezeGap(activeFreeze.totalGapSec, isRu = settings.language == "ru")
+                    val primaryLabel = if (!ignoringBattery && !backgroundRestricted) {
+                        strings.batteryAction
+                    } else {
+                        strings.btnOpenAppSettings
+                    }
+                    val primaryAction: () -> Unit = {
+                        if (!ignoringBattery && !backgroundRestricted) {
+                            requestBatteryExemption(context)
+                        } else {
+                            openAppDetailsSettings(context)
+                        }
+                    }
+                    BackgroundAlertCard(
+                        icon = Icons.Rounded.WarningAmber,
+                        title = strings.freezeAlertTitle,
+                        body = strings.freezeAlertBody.replace("%s", gapText),
+                        primaryActionLabel = primaryLabel,
+                        onPrimaryAction = primaryAction,
+                        secondaryActionLabel = if (!settings.keepWakeLock) strings.btnEnableWakeLock else null,
+                        onSecondaryAction = if (!settings.keepWakeLock) {
+                            { ProxyController.setKeepWakeLockAsync(true) }
+                        } else {
+                            null
+                        },
+                        onDismiss = { ProxyController.dismissFreezeNotice() },
+                    )
+                }
+                backgroundRestricted -> {
+                    BackgroundAlertCard(
+                        icon = Icons.Rounded.WarningAmber,
+                        title = strings.bgRestrictedTitle,
+                        body = strings.bgRestrictedBody,
+                        primaryActionLabel = strings.btnOpenAppSettings,
+                        onPrimaryAction = { openAppDetailsSettings(context) },
+                    )
+                }
+                isRunning && !notificationsEnabled -> {
+                    BackgroundAlertCard(
+                        icon = Icons.Rounded.NotificationsOff,
+                        title = strings.notificationsOffTitle,
+                        body = strings.notificationsOffBody,
+                        primaryActionLabel = strings.btnEnableNotifications,
+                        onPrimaryAction = { openNotificationSettings(context) },
+                    )
+                }
+            }
         }
 
         AnimatedVisibility(
@@ -235,7 +304,7 @@ fun ConnectionScreen(
             }
         }
 
-        if (!ignoringBattery) {
+        if (!ignoringBattery && !backgroundRestricted && freezeNotice == null) {
             BatteryPromptCard(
                 strings = strings,
                 onRequestExemption = { requestBatteryExemption(context) },
@@ -1359,6 +1428,113 @@ private fun ErrorAlertCard(
 }
 
 @Composable
+private fun BackgroundAlertCard(
+    icon: ImageVector,
+    title: String,
+    body: String,
+    primaryActionLabel: String,
+    onPrimaryAction: () -> Unit,
+    secondaryActionLabel: String? = null,
+    onSecondaryAction: (() -> Unit)? = null,
+    onDismiss: (() -> Unit)? = null,
+) {
+    val velvet = MaterialTheme.velvet
+    val cs = MaterialTheme.colorScheme
+
+    VelvetCard(
+        rimColor = velvet.warning.copy(alpha = 0.30f),
+        shape = RoundedCornerShape(22.dp),
+    ) {
+        Column(
+            modifier = Modifier.fillMaxWidth(),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.Top,
+            ) {
+                VelvetIconBadge(
+                    containerColor = velvet.warningSoft,
+                    contentColor = velvet.warning,
+                ) {
+                    Icon(
+                        imageVector = icon,
+                        contentDescription = null,
+                        modifier = Modifier.size(20.dp),
+                    )
+                }
+                Spacer(Modifier.width(13.dp))
+                Column(
+                    modifier = Modifier.weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(3.dp),
+                ) {
+                    Text(
+                        text = title,
+                        style = MaterialTheme.typography.titleSmall,
+                        color = cs.onSurface,
+                    )
+                    Text(
+                        text = body,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = cs.onSurfaceVariant,
+                    )
+                }
+                if (onDismiss != null) {
+                    Spacer(Modifier.width(6.dp))
+                    Box(
+                        modifier = Modifier
+                            .size(30.dp)
+                            .clip(RoundedCornerShape(9.dp))
+                            .clickable(onClick = onDismiss),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Close,
+                            contentDescription = null,
+                            tint = cs.onSurfaceVariant,
+                            modifier = Modifier.size(16.dp),
+                        )
+                    }
+                }
+            }
+            Column(
+                modifier = Modifier.fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                FilledTonalButton(
+                    onClick = onPrimaryAction,
+                    shape = RoundedCornerShape(12.dp),
+                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Text(
+                        text = primaryActionLabel,
+                        style = MaterialTheme.typography.labelLarge,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                if (secondaryActionLabel != null && onSecondaryAction != null) {
+                    OutlinedButton(
+                        onClick = onSecondaryAction,
+                        shape = RoundedCornerShape(12.dp),
+                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Text(
+                            text = secondaryActionLabel,
+                            style = MaterialTheme.typography.labelLarge,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
 private fun BatteryPromptCard(
     strings: AppStrings,
     onRequestExemption: () -> Unit,
@@ -1450,6 +1626,24 @@ private fun requestBatteryExemption(context: Context) {
     }
 }
 
+private fun openAppDetailsSettings(context: Context) {
+    val intent = Intent(
+        Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+        Uri.fromParts("package", context.packageName, null),
+    ).apply { addFlags(Intent.FLAG_ACTIVITY_NEW_TASK) }
+    runCatching { context.startActivity(intent) }
+}
+
+private fun openNotificationSettings(context: Context) {
+    val intent = Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).apply {
+        putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName)
+        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+    }
+    runCatching { context.startActivity(intent) }.onFailure {
+        openAppDetailsSettings(context)
+    }
+}
+
 private fun formatUptime(totalSec: Long): String {
     val h = totalSec / 3600
     val m = (totalSec % 3600) / 60
@@ -1457,9 +1651,42 @@ private fun formatUptime(totalSec: Long): String {
     return String.format(Locale.US, "%02d:%02d:%02d", h, m, s)
 }
 
+private fun formatFreezeGap(totalSec: Long, isRu: Boolean): String {
+    val safeSec = totalSec.coerceAtLeast(1L)
+    val h = safeSec / 3600L
+    val m = (safeSec % 3600L) / 60L
+    val s = safeSec % 60L
+    return if (isRu) {
+        when {
+            h > 0L && m > 0L -> "$h ч $m мин"
+            h > 0L -> "$h ч"
+            m > 0L -> "$m мин"
+            else -> "$s с"
+        }
+    } else {
+        when {
+            h > 0L && m > 0L -> "${h}h ${m}m"
+            h > 0L -> "${h}h"
+            m > 0L -> "${m}m"
+            else -> "${s}s"
+        }
+    }
+}
+
 private fun isIgnoringBatteryOptimizations(context: Context): Boolean {
     val pm = context.getSystemService(Context.POWER_SERVICE) as PowerManager
     return pm.isIgnoringBatteryOptimizations(context.packageName)
+}
+
+private fun isBackgroundRestricted(context: Context): Boolean {
+    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.P) return false
+    val am = context.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager ?: return false
+    return runCatching { am.isBackgroundRestricted }.getOrDefault(false)
+}
+
+private fun areNotificationsEnabled(context: Context): Boolean {
+    val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return true
+    return runCatching { nm.areNotificationsEnabled() }.getOrDefault(true)
 }
 
 fun copyToClipboard(

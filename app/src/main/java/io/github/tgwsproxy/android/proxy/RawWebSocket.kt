@@ -2,6 +2,7 @@ package io.github.tgwsproxy.android.proxy
 
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.Channel
@@ -111,11 +112,9 @@ class RawWebSocket private constructor(
         if (isClosed) throw IOException("WebSocket closed")
         val frame = buildFrame(OP_BINARY, data, off, len, mask = true)
         writeMutex.withLock {
-            withContext(Dispatchers.IO) {
-                if (isClosed) throw IOException("WebSocket closed")
-                output.write(frame)
-                output.flush()
-            }
+            if (isClosed) throw IOException("WebSocket closed")
+            output.write(frame)
+            output.flush()
         }
     }
 
@@ -137,11 +136,9 @@ class RawWebSocket private constructor(
             pos = writeFrameInto(combined, pos, OP_BINARY, p, 0, p.size, mask = true)
         }
         writeMutex.withLock {
-            withContext(Dispatchers.IO) {
-                if (isClosed) throw IOException("WebSocket closed")
-                output.write(combined)
-                output.flush()
-            }
+            if (isClosed) throw IOException("WebSocket closed")
+            output.write(combined)
+            output.flush()
         }
     }
 
@@ -149,15 +146,13 @@ class RawWebSocket private constructor(
         if (isClosed) throw IOException("WebSocket closed")
         val frame = buildFrame(OP_PING, payload, 0, payload.size, mask = true)
         writeMutex.withLock {
-            withContext(Dispatchers.IO) {
-                if (isClosed) throw IOException("WebSocket closed")
-                output.write(frame)
-                output.flush()
-            }
+            if (isClosed) throw IOException("WebSocket closed")
+            output.write(frame)
+            output.flush()
         }
     }
 
-    suspend fun recv(): ByteArray? = withContext(Dispatchers.IO) {
+    suspend fun recv(): ByteArray? {
         while (!isClosed) {
             val (opcode, payload, fin) = readFrame()
             lastRecvMs = ProxyClock.monotonicMs()
@@ -176,7 +171,7 @@ class RawWebSocket private constructor(
                         }
                     } catch (_: Exception) {
                     }
-                    return@withContext null
+                    return null
                 }
                 OP_PING -> {
                     try {
@@ -197,7 +192,7 @@ class RawWebSocket private constructor(
                 }
                 OP_CONT, OP_TEXT, OP_BINARY -> {
                     if (fin && fragBuffer.size() == 0) {
-                        return@withContext payload
+                        return payload
                     }
                     if (fragBuffer.size() + payload.size > MAX_MESSAGE_LEN) {
                         throw IOException("WS message too large: ${fragBuffer.size() + payload.size} bytes")
@@ -206,12 +201,12 @@ class RawWebSocket private constructor(
                     if (!fin) continue
                     val message = fragBuffer.toByteArray()
                     fragBuffer.reset()
-                    return@withContext message
+                    return message
                 }
                 else -> continue
             }
         }
-        null
+        return null
     }
 
     suspend fun close(timeoutMs: Long = CLOSE_TIMEOUT_MS) {
@@ -448,7 +443,8 @@ class RawWebSocket private constructor(
             ipPreference: String = DnsResolver.IP_PREF_AUTO,
             cleanIpOverride: String = "",
             portOverride: Int? = null,
-        ): RawWebSocket = withContext(Dispatchers.IO) {
+            ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+        ): RawWebSocket = withContext(ioDispatcher) {
             val effectiveTimeout = timeoutMs.coerceIn(200, 10_000)
             val port = portOverride ?: if (secure) 443 else 80
             val deadlineMs = ProxyClock.monotonicMs() + effectiveTimeout
@@ -491,6 +487,7 @@ class RawWebSocket private constructor(
                     port = port,
                     timeoutMs = remainingTimeoutMs(),
                     bufferSize = bufferSize,
+                    ioDispatcher = ioDispatcher,
                 )
             } catch (t: Throwable) {
                 logConnectFailure("tcp", null, t)
@@ -618,9 +615,10 @@ class RawWebSocket private constructor(
             port: Int,
             timeoutMs: Int,
             bufferSize: Int,
+            ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
         ): Socket {
             if (addresses.size == 1) {
-                return connectSingleTcp(addresses[0], port, timeoutMs, bufferSize)
+                return connectSingleTcp(addresses[0], port, timeoutMs, bufferSize, ioDispatcher)
             }
             val candidates = addresses.take(3)
             val winner = AtomicReference<Socket?>(null)
@@ -630,7 +628,7 @@ class RawWebSocket private constructor(
             val failedSignal = Channel<Unit>(Channel.CONFLATED)
 
             val resultSock = coroutineScope {
-                val launcher = launch(Dispatchers.IO) {
+                val launcher = launch(ioDispatcher) {
                     for ((idx, addr) in candidates.withIndex()) {
                         if (winner.get() != null || !isActive) break
                         if (idx > 0) {
@@ -639,7 +637,7 @@ class RawWebSocket private constructor(
                         }
                         launch {
                             try {
-                                val s = connectSingleTcp(addr, port, timeoutMs, bufferSize)
+                                val s = connectSingleTcp(addr, port, timeoutMs, bufferSize, ioDispatcher)
                                 if (winner.compareAndSet(null, s)) {
                                     if (!done.complete(s)) {
                                         try { s.close() } catch (_: Exception) {}
@@ -683,7 +681,8 @@ class RawWebSocket private constructor(
             port: Int,
             timeoutMs: Int,
             bufferSize: Int,
-        ): Socket = withContext(Dispatchers.IO) {
+            ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+        ): Socket = withContext(ioDispatcher) {
             val sock = Socket()
             val cancelHandle = coroutineContext[Job]?.invokeOnCompletion { cause ->
                 if (cause != null) {

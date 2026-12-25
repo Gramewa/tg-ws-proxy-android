@@ -13,8 +13,8 @@ android {
         minSdk = 26
         targetSdk = 35
         // Upstream Flowseal/tg-ws-proxy v1.12.0+ protocol parity
-        versionCode = 131
-        versionName = "1.3.1"
+        versionCode = 132
+        versionName = "1.3.2"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables {
